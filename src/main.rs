@@ -1,7 +1,9 @@
-use tokio::{io::{AsyncWriteExt, BufReader, AsyncBufReadExt}, net::{TcpListener, TcpStream}};
+use tokio::net::{TcpListener, TcpStream};
 use std::io;
 use std::net::SocketAddr;
 use tokio::sync::broadcast::{channel, Sender};
+use tokio_tungstenite::tungstenite::{Message, Result};
+use futures_util::{SinkExt, StreamExt};
 
 const ADDRESS: &str = "127.0.0.1:8080";
 const CHANNEL_CAPACITY: usize = 64;
@@ -12,28 +14,34 @@ struct ChatMessage {
     sender: SocketAddr
 }
 
-async fn handle_client(stream: TcpStream, addr: SocketAddr, tx: Sender<ChatMessage>) -> io::Result<()>{
+async fn handle_client(stream: TcpStream, addr: SocketAddr, tx: Sender<ChatMessage>) -> Result<()> {
+    let ws_stream = tokio_tungstenite::accept_async(stream).await?;
     let mut rx = tx.subscribe();
-    let (reader, mut writer) = stream.into_split();
-    let mut reader = BufReader::new(reader);
-    let mut line = String::new();
+    let (mut writer, mut reader) = ws_stream.split();
 
     loop {
         tokio::select! {
-            result = reader.read_line(&mut line) => {
-                let byte_read = result?;
-                if byte_read == 0 {
-                    break;
+            result = reader.next() => {
+                match result {
+                    Some(Ok(Message::Text(text))) => {
+                        println!("Client {addr}: sent a message");
+                        let formatted_msg = format!("[{addr}]: {text}");
+                        let _ = tx.send(ChatMessage {message: formatted_msg, sender: addr,});
+                    },
+                    None => break,
+                    Some(Ok(Message::Close(_))) => break,
+                    Some(Err(e)) => {
+                        eprintln!("Error: Reading messages, err = {e}");
+                        break;
+                    },
+                    Some(Ok(_)) => {},
                 }
-                let formatted_msg = format!("[{addr}]: {line}");
-                let _ = tx.send(ChatMessage {message: formatted_msg, sender: addr,});
-                line.clear();
             }
             result = rx.recv() => {
                 match result {
                     Ok(ChatMessage { message, sender }) => {
                         if sender != addr {
-                            writer.write_all(message.as_bytes()).await?;
+                            writer.send(Message::text(message)).await?;
                         }
                     }
                     Err(_) => break,
